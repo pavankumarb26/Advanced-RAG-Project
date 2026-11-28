@@ -10,10 +10,17 @@
             "previewLimit": 50,
             "server": "dpg-dbm2opuc6qcc73fqfjrg-a.ohio-postgres.render.com",
             "port": 5432,
+            "askForPassword": true,
+            "sshOptions": {
+                "port": 22,
+                "username": "atlas_user",
+                "host": "dpg-dbm2opuc6qcc73fqfjrg-a.ohio-postgres.render.com"
+            },
             "driver": "PostgreSQL",
             "name": "Render PostgreSQL",
             "database": "rag_learning",
-            "username": "atlas_user"
+            "username": "atlas_user",
+            "connectionTimeout": 30
         }
     ]
 }
