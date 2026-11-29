@@ -14,7 +14,7 @@ def index():
     """Return an initialized Pinecone index. Safe for repeated requests in one process."""
     s = settings()
     if not s.pinecone_api_key:
-        raise RuntimeError("PINECONE_API_KEY is missing from .env")
+        raise R0untimeError("PINECONE_API_KEY is missing from .env")
     if not s.pinecone_index_name:
         raise RuntimeError("PINECONE_INDEX_NAME is missing from .env")
     pc = Pinecone(api_key=s.pinecone_api_key)
