@@ -236,9 +236,30 @@ def complete_upload(
         raise HTTPException(409, "Already processing")
 
     try:
-        # Start local document ingestion
         process_document(row["file_path"])
 
+        # Verify the actual status after ingestion
+        with connection() as conn:
+            updated = conn.execute(
+                """
+                SELECT status
+                FROM documents
+                WHERE id=%s AND tenant_id=%s
+                """,
+                (body.document_id, p.tenant)
+            ).fetchone()
+
+        if not updated:
+            raise HTTPException(404, "Document not found")
+
+        if updated["status"] != "ready":
+            raise HTTPException(
+                409,
+                f"Ingestion did not complete. Current status: {updated['status']}"
+            )
+
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             502,

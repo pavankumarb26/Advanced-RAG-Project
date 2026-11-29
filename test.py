@@ -1,3 +1,5 @@
-from app.config import settings
+from app.model import embed
 
-print(settings().groq_api_key)
+vector = embed("Testing embedding dimensions")
+
+print("Embedding dimension:", len(vector))

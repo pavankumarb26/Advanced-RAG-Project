@@ -85,111 +85,100 @@ def resolve_file_path(file_path, upload_dir):
 def process_document(file_path):
     s = settings()
 
+    log.info("Starting ingestion for path: %r", file_path)
+
     with connection() as conn:
         doc = conn.execute(
             'SELECT * FROM documents WHERE file_path=%s FOR UPDATE',
             (file_path,)
         ).fetchone()
 
-        if not doc or doc['status'] == 'ready':
+        if not doc:
+            log.error("No document found for file_path: %r", file_path)
             return
 
-        if doc['status'] not in ('pending', 'failed'):
+        log.info(
+            "Document found: id=%s status=%s",
+            doc["id"],
+            doc["status"]
+        )
+
+        if doc["status"] == "ready":
+            log.info("Document is already ready")
+            return
+
+        if doc["status"] not in ("pending", "failed"):
+            log.warning("Cannot process document with status: %s", doc["status"])
             return
 
         conn.execute(
             "UPDATE documents SET status='processing' WHERE id=%s",
-            (doc['id'],)
+            (doc["id"],)
         )
 
+    log.info("Document status changed to processing")
+
     try:
-        path = resolve_file_path(doc['file_path'], s.upload_dir)
-
-        if not path.is_file():
-            raise FileNotFoundError(f'Document not found: {path.name}')
-
-        if path.stat().st_size > s.max_upload_bytes:
-            raise ValueError('Upload too large')
-
-        blob = path.read_bytes()
-
-        if len(blob) > s.max_upload_bytes:
-            raise ValueError('Upload too large')
-
-        suffix = path.suffix.lower()
-
-        if suffix == '.pdf' and not blob.startswith(b'%PDF'):
-            raise ValueError('Invalid PDF')
-
+        resolved_path = resolve_file_path(doc["file_path"], s.upload_dir)
+        blob = resolved_path.read_bytes()
+        suffix = resolved_path.suffix.lower()
         pages = parse(blob, suffix)
 
-        parts = [
-            (page, part)
-            for page, text in pages
-            for part in chunks(text)
-        ]
+        records = []
+        for page_num, text in pages:
+            for chunk_idx, chunk_text in enumerate(chunks(text)):
+                records.append(
+                    {
+                        "id": f"{doc['id']}:v{doc['current_version']}:p{page_num}:c{chunk_idx}",
+                        "values": embed(chunk_text),
+                        "metadata": {
+                            "document_id": str(doc["id"]),
+                            "tenant_id": doc["tenant_id"],
+                            "title": doc["title"],
+                            "owner_sub": doc["owner_sub"],
+                            "allowed_groups": list(doc["allowed_groups"] or []),
+                            "page": page_num,
+                            "chunk_index": chunk_idx,
+                            "version": doc["current_version"],
+                            "text": chunk_text,
+                        },
+                    }
+                )
 
-        if not parts:
-            raise ValueError(
-                'No extractable text; scanned PDFs need OCR'
-            )
+        if not records:
+            raise ValueError("No extractable text found in document")
 
-        vectors = []
-
-        for i, (page, part) in enumerate(parts):
-            vectors.append({
-                'id': f'{doc["id"]}:{doc["current_version"]}:{i}',
-                'values': embed(part),
-                'metadata': {
-                    'document_id': str(doc['id']),
-                    'title': doc['title'],
-                    'page': page,
-                    'text': part,
-                    'owner_sub': doc['owner_sub'],
-                    'allowed_groups': doc['allowed_groups']
-                }
-            })
-
-        # Store vectors in small batches.
-        for i in range(0, len(vectors), 50):
-            upsert(
-                doc['tenant_id'],
-                vectors[i:i + 50]
-            )
+        batch_size = 100
+        for i in range(0, len(records), batch_size):
+            upsert(doc["tenant_id"], records[i:i + batch_size])
 
         with connection() as conn:
             conn.execute(
                 "UPDATE documents SET status='ready' WHERE id=%s",
-                (doc['id'],)
+                (doc["id"],),
             )
-
             audit(
                 conn,
-                doc['owner_sub'],
-                doc['tenant_id'],
-                'ingest_ready',
-                {
-                    'document_id': str(doc['id']),
-                    'chunks': len(parts)
-                }
+                doc["owner_sub"],
+                doc["tenant_id"],
+                "document_ready",
+                {"document_id": str(doc["id"]), "chunks": len(records)},
             )
 
-        log.info(
-            'Ingested document %s chunks=%d',
-            doc['id'],
-            len(parts)
-        )
+        log.info("Document %s indexed (%d chunks)", doc["id"], len(records))
 
-    except Exception:
-        log.exception(
-            'Ingestion failed for document %s',
-            doc['id']
-        )
-
+    except Exception as exc:
+        log.exception("Ingestion failed for document %s", doc["id"])
         with connection() as conn:
             conn.execute(
                 "UPDATE documents SET status='failed' WHERE id=%s",
-                (doc['id'],)
+                (doc["id"],),
             )
-
+            audit(
+                conn,
+                doc["owner_sub"],
+                doc["tenant_id"],
+                "document_failed",
+                {"document_id": str(doc["id"]), "error": str(exc)},
+            )
         raise
