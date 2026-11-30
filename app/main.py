@@ -1,4 +1,5 @@
 
+import logging
 import uuid
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from worker.ingest import process_document
 
 initialize()
 
+log = logging.getLogger(__name__)
 BASE = Path(__file__).resolve().parent
 
 app = FastAPI(
@@ -103,6 +105,7 @@ def ready():
         return {"status": "ready"}
 
     except Exception as exc:
+        log.exception("Database readiness check failed")
         raise HTTPException(
             503,
             "Database unavailable"

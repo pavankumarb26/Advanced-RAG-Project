@@ -139,6 +139,59 @@ jobs:
           echo "ECR image URI constructed successfully"
 
       # ----------------------------------------
+      # PRE-PULL DISK & LOG CLEANUP
+      # ----------------------------------------
+
+      - name: Check Disk and Clean Unused Images
+        id: pre_cleanup
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY_NAME }}
+        run: |
+          set -euo pipefail
+
+          echo "=== Disk usage before cleanup ==="
+          df -h
+          docker system df || true
+
+          # Record currently running image so it is preserved for rollback
+          PREV_IMAGE=$(docker inspect -f '{{.Config.Image}}' atlas-enterprise-ai 2>/dev/null || true)
+          PREV_IMAGE_ID=$(docker inspect -f '{{.Image}}' atlas-enterprise-ai 2>/dev/null || true)
+          echo "prev_image=$PREV_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "prev_image_id=$PREV_IMAGE_ID" >> "$GITHUB_OUTPUT"
+
+          # Clean old GitHub Actions runner diagnostic logs (>3 days) and temp files (>1 day)
+          RUNNER_ROOT="${RUNNER_WORKSPACE:-/home/ubuntu/github-actions-runner/_work}"
+          RUNNER_ROOT="${RUNNER_ROOT%/_work*}"
+          if [ -d "$RUNNER_ROOT/_diag" ]; then
+            find "$RUNNER_ROOT/_diag" -type f -name '*.log' -mtime +3 -delete || true
+          fi
+          if [ -d "$RUNNER_ROOT/_work/_temp" ]; then
+            find "$RUNNER_ROOT/_work/_temp" -mindepth 1 -mtime +1 -delete || true
+          fi
+
+          # Prune dangling images and build cache (never touches volumes)
+          docker image prune -f || true
+          docker builder prune -f || true
+
+          # Remove images older than the currently running image before pulling,
+          # while never removing any image used by a running container.
+          RUNNING_IDS=$(docker ps -q | xargs -r docker inspect -f '{{.Image}}' 2>/dev/null || true)
+          for img_id in $(docker images --no-trunc -q | sort -u); do
+            if [ -n "$PREV_IMAGE_ID" ] && [ "$img_id" = "$PREV_IMAGE_ID" ]; then
+              continue
+            fi
+            if echo "$RUNNING_IDS" | grep -qx "$img_id"; then
+              continue
+            fi
+            docker rmi "$img_id" 2>/dev/null || true
+          done
+
+          echo "=== Disk usage after pre-pull cleanup ==="
+          df -h
+
+      # ----------------------------------------
       # PULL IMAGE
       # ----------------------------------------
 
@@ -195,6 +248,22 @@ jobs:
             exit 1
           fi
 
+          # Validate DATABASE_URL format and SSL mode without exposing credentials
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse, parse_qs
+
+          raw = os.environ.get("DATABASE_URL", "")
+          stripped = raw.strip()
+          if raw != stripped:
+              print("::warning::DATABASE_URL contains leading/trailing whitespace or newlines; it will be stripped before container start.")
+          parsed = urlparse(stripped)
+          if parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname:
+              raise SystemExit("::error::DATABASE_URL is not a valid PostgreSQL connection URI")
+          sslmode = (parse_qs(parsed.query).get("sslmode") or [""])[0]
+          print(f"DATABASE_URL validated (scheme={parsed.scheme}, host={parsed.hostname}, sslmode={sslmode or 'not set'})")
+          PY
+
           echo "All required application secrets are available"
 
       # ----------------------------------------
@@ -247,7 +316,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Persistent Docker volume for uploaded documents
+          # Strip accidental leading/trailing whitespace/newlines from DATABASE_URL
+          DATABASE_URL="$(python3 -c 'import os; print(os.environ["DATABASE_URL"].strip(), end="")')"
+          export DATABASE_URL
+
+          # Persistent Docker volume for uploaded documents (never pruned)
           docker volume create atlas-uploads
 
           docker run -d \
@@ -271,7 +344,7 @@ jobs:
             -e MEMORY_TURNS \
             -e UPLOAD_DIR \
             -e MAX_UPLOAD_BYTES \
-            -v atlas-uploads:/app/uploaded_docs \
+            -v atlas-uploads:/srv/uploaded_docs \
             -p 8000:8000 \
             "$IMAGE"
 
@@ -283,29 +356,163 @@ jobs:
         run: |
           set -euo pipefail
 
-          sleep 10
+          HTTP_CODE=""
+          BODY=""
 
-          if ! docker inspect \
-            -f '{{.State.Running}}' \
-            atlas-enterprise-ai | grep -qx true; then
+          for attempt in $(seq 1 20); do
+            if ! docker inspect -f '{{.State.Running}}' atlas-enterprise-ai 2>/dev/null | grep -qx true; then
+              echo "::error::Container stopped unexpectedly"
+              docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}}' atlas-enterprise-ai || true
+              docker logs --tail 200 atlas-enterprise-ai || true
+              exit 1
+            fi
 
-            echo "::error::Container is not running"
-            docker logs --tail 100 atlas-enterprise-ai
-            exit 1
-          fi
+            RESPONSE=$(curl -sS -w '\n%{http_code}' http://127.0.0.1:8000/health/ready 2>&1 || true)
+            HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n1)
+            BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
 
-          curl --fail --silent --show-error \
-            --retry 5 \
-            --retry-delay 3 \
-            --retry-connrefused \
-            http://127.0.0.1:8000/health/ready
+            if [ "$HTTP_CODE" = "200" ]; then
+              echo "Readiness check passed: $BODY"
+              echo "Atlas Enterprise AI deployed successfully"
+              exit 0
+            fi
 
-          echo "Atlas Enterprise AI deployed successfully"
+            echo "Waiting for /health/ready (attempt $attempt/20, status=${HTTP_CODE:-unreachable})..."
+            sleep 3
+          done
+
+          echo "::error::Deployment health check failed (HTTP ${HTTP_CODE:-unreachable}): $BODY"
+          docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}}' atlas-enterprise-ai || true
+          docker logs --tail 200 atlas-enterprise-ai || true
+          exit 1
 
       # ----------------------------------------
-      # CLEANUP
+      # CLEANUP & ROLLBACK
       # ----------------------------------------
 
-      - name: Clean Unused Docker Images
+      - name: Prune Images Older Than Current and Previous
+        if: success()
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          PREV_IMAGE: ${{ steps.pre_cleanup.outputs.prev_image }}
         run: |
-          docker image prune -f
+          set -euo pipefail
+
+          CURR_IMAGE_ID=$(docker inspect -f '{{.Image}}' atlas-enterprise-ai 2>/dev/null || true)
+          PREV_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$PREV_IMAGE" 2>/dev/null || true)
+          RUNNING_IDS=$(docker ps -q | xargs -r docker inspect -f '{{.Image}}' 2>/dev/null || true)
+
+          # Keep current image, previous rollback image, and any running container images; never prune volumes
+          for img_id in $(docker images --no-trunc -q | sort -u); do
+            if [ -n "$CURR_IMAGE_ID" ] && [ "$img_id" = "$CURR_IMAGE_ID" ]; then
+              continue
+            fi
+            if [ -n "$PREV_IMAGE_ID" ] && [ "$img_id" = "$PREV_IMAGE_ID" ]; then
+              continue
+            fi
+            if echo "$RUNNING_IDS" | grep -qx "$img_id"; then
+              continue
+            fi
+            docker rmi "$img_id" 2>/dev/null || true
+          done
+
+          docker image prune -f || true
+          echo "=== Disk usage after deployment (retaining current + 1 rollback image) ==="
+          df -h
+          docker system df || true
+
+      - name: Collect Diagnostics and Rollback on Failure
+        if: failure()
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          PREV_IMAGE: ${{ steps.pre_cleanup.outputs.prev_image }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_CHAT_MODEL: ${{ secrets.GROQ_CHAT_MODEL }}
+          EMBEDDING_MODEL: ${{ secrets.EMBEDDING_MODEL }}
+          EMBED_DIM: "384"
+          PINECONE_API_KEY: ${{ secrets.PINECONE_API_KEY }}
+          PINECONE_INDEX_NAME: ${{ secrets.PINECONE_INDEX_NAME }}
+          PINECONE_CLOUD: ${{ secrets.PINECONE_CLOUD }}
+          PINECONE_REGION: ${{ secrets.PINECONE_REGION }}
+          PINECONE_READY_TIMEOUT: ${{ secrets.PINECONE_READY_TIMEOUT }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RIUS_API_KEY: ${{ secrets.RIUS_API_KEY }}
+          RIUS_SERVICE_NAME: ${{ secrets.RIUS_SERVICE_NAME }}
+          RIUS_DISABLED: ${{ secrets.RIUS_DISABLED }}
+          RIUS_CAPTURE_CONTENT: ${{ secrets.RIUS_CAPTURE_CONTENT }}
+          HITL_ENABLED: ${{ secrets.HITL_ENABLED }}
+          MEMORY_TURNS: ${{ secrets.MEMORY_TURNS }}
+          UPLOAD_DIR: uploaded_docs
+          MAX_UPLOAD_BYTES: "10485760"
+        run: |
+          echo "=== Disk usage ==="
+          df -h || true
+          docker system df || true
+          echo "=== Containers ==="
+          docker ps -a || true
+          echo "=== Failed container state & logs ==="
+          docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}}' atlas-enterprise-ai 2>/dev/null || true
+          docker logs --tail 200 atlas-enterprise-ai 2>/dev/null || true
+
+          if [ -n "${PREV_IMAGE:-}" ] && docker image inspect "$PREV_IMAGE" >/dev/null 2>&1; then
+            echo "=== Rolling back to previous working image: $PREV_IMAGE ==="
+            docker rm -f atlas-enterprise-ai || true
+
+            DATABASE_URL="$(python3 -c 'import os; print(os.environ.get("DATABASE_URL", "").strip(), end="")')"
+            export DATABASE_URL
+
+            docker run -d \
+              --name atlas-enterprise-ai \
+              --restart unless-stopped \
+              -e GROQ_API_KEY \
+              -e GROQ_CHAT_MODEL \
+              -e EMBEDDING_MODEL \
+              -e EMBED_DIM \
+              -e PINECONE_API_KEY \
+              -e PINECONE_INDEX_NAME \
+              -e PINECONE_CLOUD \
+              -e PINECONE_REGION \
+              -e PINECONE_READY_TIMEOUT \
+              -e DATABASE_URL \
+              -e RIUS_API_KEY \
+              -e RIUS_SERVICE_NAME \
+              -e RIUS_DISABLED \
+              -e RIUS_CAPTURE_CONTENT \
+              -e HITL_ENABLED \
+              -e MEMORY_TURNS \
+              -e UPLOAD_DIR \
+              -e MAX_UPLOAD_BYTES \
+              -v atlas-uploads:/srv/uploaded_docs \
+              -p 8000:8000 \
+              "$PREV_IMAGE"
+
+            ROLLBACK_OK=false
+            for attempt in $(seq 1 20); do
+              if ! docker inspect -f '{{.State.Running}}' atlas-enterprise-ai 2>/dev/null | grep -qx true; then
+                echo "::error::Rollback container stopped unexpectedly"
+                break
+              fi
+
+              CODE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health/ready 2>/dev/null || true)
+              if [ "$CODE" = "200" ]; then
+                echo "Rollback succeeded: previous container is healthy"
+                ROLLBACK_OK=true
+                break
+              fi
+              echo "Waiting for rollback /health/ready (attempt $attempt/20, status=${CODE:-unreachable})..."
+              sleep 3
+            done
+
+            if [ "$ROLLBACK_OK" != "true" ]; then
+              echo "::error::Rollback health check failed; keeping failed image $IMAGE for investigation"
+              docker inspect -f 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}}' atlas-enterprise-ai 2>/dev/null || true
+              docker logs --tail 200 atlas-enterprise-ai 2>/dev/null || true
+              exit 1
+            fi
+
+            if [ -n "${IMAGE:-}" ] && [ "$IMAGE" != "$PREV_IMAGE" ]; then
+              docker rmi "$IMAGE" || true
+            fi
+          else
+            echo "::warning::No previous working image available for rollback"
+          fi
