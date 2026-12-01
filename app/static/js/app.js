@@ -5,7 +5,9 @@ let conversationId =
   sessionStorage.getItem("atlas_conversation_id") || crypto.randomUUID();
 sessionStorage.setItem("atlas_conversation_id", conversationId);
 $("newChat").onclick = () => {
-  conversationId = crypto.randomUUID();
+  conversationId =  crypto.randomUUID
+    ? crypto.randomUUID()
+    : 'session-' + Date.now() + '-' + Math.random().toString(36).substring(2);
   sessionStorage.setItem("atlas_conversation_id", conversationId);
   $("messages").replaceChildren();
   toast("Started a new conversation");
