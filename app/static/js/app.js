@@ -1,15 +1,25 @@
 // Simple single-workspace UI. No login, tokens, or user accounts.
 const $ = (id) => document.getElementById(id);
-// Single-workspace conversation identifier, not an authentication token.
-let conversationId =
-  sessionStorage.getItem("atlas_conversation_id") || crypto.randomUUID();
-sessionStorage.setItem("atlas_conversation_id", conversationId);
-$("newChat").onclick = () => {
-  conversationId =  crypto.randomUUID
+
+// Generate a conversation identifier with fallback.
+const generateConversationId = () => {
+  return crypto.randomUUID
     ? crypto.randomUUID()
     : 'session-' + Date.now() + '-' + Math.random().toString(36).substring(2);
+};
+
+// Single-workspace conversation identifier, not an authentication token.
+let conversationId =
+  sessionStorage.getItem("atlas_conversation_id") || generateConversationId();
+
+sessionStorage.setItem("atlas_conversation_id", conversationId);
+
+$("newChat").onclick = () => {
+  conversationId = generateConversationId();
+
   sessionStorage.setItem("atlas_conversation_id", conversationId);
   $("messages").replaceChildren();
+
   toast("Started a new conversation");
 };
 
